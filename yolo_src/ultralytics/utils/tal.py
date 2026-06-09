@@ -299,6 +299,80 @@ class RotatedTaskAlignedAssigner(TaskAlignedAssigner):
         ap_dot_ad = (ap * ad).sum(dim=-1)
         return (ap_dot_ab >= 0) & (ap_dot_ab <= norm_ab) & (ap_dot_ad >= 0) & (ap_dot_ad <= norm_ad)  # is_in_box
 
+"""
+    动态ATSS分配器:
+    ATSS 通过动态计算每个真实框的 IoU 阈值来选择正负样本
+    阈值 = 候选框 IoU 的均值 + 标准差，从而自适应地适应不同目标。
+
+    可调参数: 
+    - topk: 用于计算动态 IoU 阈值的候选框数量, 默认9
+
+"""
+class DynamicATSSAssigner:
+    """
+    Dynamic ATSS assigner.
+    Paper: Bridging the Gap Between Anchor-based and Anchor-free Detection via ATSS
+    """
+    def __init__(self, topk=9, num_classes=80, alpha=0.5, beta=6.0, stride=None):
+        self.topk = topk
+        self.num_classes = num_classes
+        self.alpha = alpha
+        self.beta = beta
+        self.stride = stride
+
+    def __call__(self, pred_scores, pred_bboxes, anchor_points, gt_labels, gt_bboxes, mask_gt):
+        bs, n_anchors, _ = pred_scores.shape
+        device = pred_scores.device
+
+        # Expand for IoU computation
+        pred_bboxes_exp = pred_bboxes.unsqueeze(2)      # [bs, n_anchors, 1, 4]
+        gt_bboxes_exp = gt_bboxes.unsqueeze(1)          # [bs, 1, n_gt, 4]
+
+        # IoU calculation
+        inter_x1 = torch.max(pred_bboxes_exp[..., 0], gt_bboxes_exp[..., 0])
+        inter_y1 = torch.max(pred_bboxes_exp[..., 1], gt_bboxes_exp[..., 1])
+        inter_x2 = torch.min(pred_bboxes_exp[..., 2], gt_bboxes_exp[..., 2])
+        inter_y2 = torch.min(pred_bboxes_exp[..., 3], gt_bboxes_exp[..., 3])
+        inter = (inter_x2 - inter_x1).clamp(0) * (inter_y2 - inter_y1).clamp(0)
+        area_pred = (pred_bboxes_exp[..., 2] - pred_bboxes_exp[..., 0]) * (pred_bboxes_exp[..., 3] - pred_bboxes_exp[..., 1])
+        area_gt = (gt_bboxes_exp[..., 2] - gt_bboxes_exp[..., 0]) * (gt_bboxes_exp[..., 3] - gt_bboxes_exp[..., 1])
+        union = area_pred + area_gt - inter + 1e-7
+        ious = inter / union                                    # [bs, n_anchors, n_gt]
+
+        # For each GT, compute mean+std of top-k IoUs
+        topk_ious, _ = torch.topk(ious, k=self.topk, dim=1)     # [bs, n_anchors, topk]
+        iou_mean = topk_ious.mean(dim=2)                        # [bs, n_anchors, n_gt]
+        iou_std  = topk_ious.std(dim=2)                         # [bs, n_anchors, n_gt]
+        dynamic_thresh = iou_mean + iou_std                     # [bs, n_anchors, n_gt]
+
+        # Positive if IoU >= dynamic threshold
+        is_pos = ious >= dynamic_thresh
+
+        # For each anchor, select the GT with max IoU
+        max_iou, max_gt_idx = ious.max(dim=2)                   # [bs, n_anchors]
+        pos_mask = is_pos.gather(2, max_gt_idx.unsqueeze(2)).squeeze(2)
+
+        # Initialize outputs
+        target_bboxes = torch.zeros((bs, n_anchors, 4), device=device)
+        target_labels = torch.full((bs, n_anchors), -1, device=device, dtype=torch.long)
+        target_scores = torch.zeros((bs, n_anchors, self.num_classes), device=device)
+        fg_mask = torch.zeros((bs, n_anchors), dtype=torch.bool, device=device)
+        target_gt_idx = torch.full((bs, n_anchors), -1, device=device, dtype=torch.long)
+
+        for b in range(bs):
+            pos_anchor = pos_mask[b]
+            if pos_anchor.sum() == 0:
+                continue
+            gt_idx = max_gt_idx[b][pos_anchor]
+            iou_val = max_iou[b][pos_anchor]
+            target_bboxes[b, pos_anchor] = gt_bboxes[b, gt_idx]
+            target_labels[b, pos_anchor] = gt_labels[b, gt_idx].squeeze(1)
+            target_scores[b, pos_anchor, gt_labels[b, gt_idx].squeeze(1)] = iou_val
+            fg_mask[b, pos_anchor] = True
+            target_gt_idx[b, pos_anchor] = gt_idx
+
+        return target_labels, target_bboxes, target_scores, fg_mask, target_gt_idx
+
 
 def make_anchors(feats, strides, grid_cell_offset=0.5):
     """Generate anchors from features."""

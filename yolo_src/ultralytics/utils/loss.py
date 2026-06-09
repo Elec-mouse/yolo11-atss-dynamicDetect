@@ -7,10 +7,16 @@ import torch.nn.functional as F
 from ultralytics.utils.metrics import OKS_SIGMA
 from ultralytics.utils.ops import crop_mask, xywh2xyxy, xyxy2xywh
 from ultralytics.utils.tal import RotatedTaskAlignedAssigner, TaskAlignedAssigner, dist2bbox, dist2rbox, make_anchors
+
+"""导入v8DetectionLoss中使用的DynamicATSSAssigner"""
+from ultralytics.utils.tal import DynamicATSSAssigner
+
 from ultralytics.utils.torch_utils import autocast
 
 from .metrics import bbox_iou, probiou
 from .tal import bbox2dist
+
+
 
 
 class VarifocalLoss(nn.Module):
@@ -156,8 +162,11 @@ class KeypointLoss(nn.Module):
 
 class v8DetectionLoss:
     """Criterion class for computing training losses."""
-
-    def __init__(self, model, tal_topk=10):  # model must be de-paralleled
+    """
+    新增参数:
+        use_dynamic_atss:   是否使用动态ATSS分配器
+    """
+    def __init__(self, model, tal_topk=10, use_dynamic_atss=False):  # model must be de-paralleled
         """Initializes v8DetectionLoss with the model, defining model-related properties and BCE loss function."""
         device = next(model.parameters()).device  # get model device
         h = model.args  # hyperparameters
@@ -173,7 +182,37 @@ class v8DetectionLoss:
 
         self.use_dfl = m.reg_max > 1
 
-        self.assigner = TaskAlignedAssigner(topk=tal_topk, num_classes=self.nc, alpha=0.5, beta=6.0)
+        """
+        选择topk参数:
+            默认使用tal_topk参数
+            若模型属性中存在tal_topk, 则使用模型属性中的值覆盖默认值
+            例如: 在训练脚本中, yolo11.model.tal_topk = 10
+        """
+        tal_topk = getattr(model, 'tal_topk', tal_topk)
+
+        """
+        选择分配器：
+            默认使用TaskAlignedAssigner
+            若use_dynamic_atss为True, 则使用DynamicATSSAssigner
+            use_dynamic_atss参数可以通过修改模型属性来启用
+            例如: 在训练脚本中, yolo11.model.use_dynamic_atss = True
+        """
+        use_dynamic_atss = getattr(model, 'use_dynamic_atss', use_dynamic_atss)
+        if use_dynamic_atss:
+            self.assigner = DynamicATSSAssigner(
+                topk=tal_topk,
+                num_classes=self.nc,
+                alpha=0.5,
+                beta=6.0,
+                stride=self.stride.tolist(),
+            )
+        else:
+            self.assigner = TaskAlignedAssigner(
+                topk=tal_topk, 
+                num_classes=self.nc, 
+                alpha=0.5, 
+                beta=6.0)
+        
         self.bbox_loss = BboxLoss(m.reg_max).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
 
@@ -743,3 +782,5 @@ class E2EDetectLoss:
         one2one = preds["one2one"]
         loss_one2one = self.one2one(one2one, batch)
         return loss_one2many[0] + loss_one2one[0], loss_one2many[1] + loss_one2one[1]
+
+
