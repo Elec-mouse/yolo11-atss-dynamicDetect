@@ -86,6 +86,8 @@ from .transformer import (
     TransformerLayer,
 )
 
+from .dynamicDetect import DynamicConv, DynamicDetect  # 导入动态检测头和卷积模块
+
 __all__ = (
     "Conv",
     "Conv2",
@@ -126,6 +128,8 @@ __all__ = (
     "BottleneckCSP",
     "Proto",
     "Detect",
+    "DynamicDetect",     # 新增动态检测头类
+    "DynamicConv",       # 新增动态卷积层类
     "Segment",
     "Pose",
     "Classify",
